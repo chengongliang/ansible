@@ -1,0 +1,3 @@
+ansible_become: true
+ENABLE_MIRROR_REGISTRY: true
+CURRENT_HOST_IP: "{% if hostvars[inventory_hostname]['ansible_ssh_host'] is defined %}{{ hostvars[inventory_hostname]['ansible_ssh_host'] }}{% else %}{{ inventory_hostname }}{% endif %}"

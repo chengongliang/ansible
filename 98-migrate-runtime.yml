@@ -1,0 +1,4 @@
+- hosts: upgrade-target
+  serial: "{{ upgrade_serial | default(1) }}"
+  roles:
+    - migrate-runtime

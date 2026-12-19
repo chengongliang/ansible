@@ -81,7 +81,48 @@
       shell: "{{ bin_dir }}/ctr -n=k8s.io images import {{ base_dir }}/k8s/{{ item }}"
       with_items: pause.tar
     when: container_runtime == 'containerd'
-  when: inventory_hostname in (groups['kube-worker'] + groups['new-worker'])
+  when: inventory_hostname in (groups['kube-master'] + groups['kube-worker'] + groups['new-worker'])
+
+- name: Docker | Ensure both k8s.gcr.io and registry.k8s.io image tags exist offline
+  shell: |
+    set -euo pipefail
+    DOCKER_BIN=$(command -v docker || echo "{{ bin_dir }}/docker")
+    for img in kube-apiserver kube-controller-manager kube-scheduler kube-proxy; do
+      if "$DOCKER_BIN" image inspect "k8s.gcr.io/${img}:{{ kube_upgrade_version }}" >/dev/null 2>&1; then
+        "$DOCKER_BIN" tag "k8s.gcr.io/${img}:{{ kube_upgrade_version }}" "registry.k8s.io/${img}:{{ kube_upgrade_version }}"
+      elif "$DOCKER_BIN" image inspect "registry.k8s.io/${img}:{{ kube_upgrade_version }}" >/dev/null 2>&1; then
+        "$DOCKER_BIN" tag "registry.k8s.io/${img}:{{ kube_upgrade_version }}" "k8s.gcr.io/${img}:{{ kube_upgrade_version }}"
+      fi
+    done
+    if "$DOCKER_BIN" image inspect "k8s.gcr.io/pause:{{ pause_version }}" >/dev/null 2>&1; then
+      "$DOCKER_BIN" tag "k8s.gcr.io/pause:{{ pause_version }}" "registry.k8s.io/pause:{{ pause_version }}"
+    elif "$DOCKER_BIN" image inspect "registry.k8s.io/pause:{{ pause_version }}" >/dev/null 2>&1; then
+      "$DOCKER_BIN" tag "registry.k8s.io/pause:{{ pause_version }}" "k8s.gcr.io/pause:{{ pause_version }}"
+    fi
+  args:
+    executable: /bin/bash
+  when: container_runtime == 'docker' and inventory_hostname in (groups['kube-master'] + groups['kube-worker'] + groups['new-worker'])
+
+- name: Containerd | Ensure both k8s.gcr.io and registry.k8s.io image tags exist offline
+  shell: |
+    set -euo pipefail
+    for img in kube-apiserver kube-controller-manager kube-scheduler kube-proxy; do
+      if {{ bin_dir }}/ctr -n=k8s.io images ls -q | grep -qx "k8s.gcr.io/${img}:{{ kube_upgrade_version }}"; then
+        {{ bin_dir }}/ctr -n=k8s.io images tag --force "k8s.gcr.io/${img}:{{ kube_upgrade_version }}" "registry.k8s.io/${img}:{{ kube_upgrade_version }}"
+      elif {{ bin_dir }}/ctr -n=k8s.io images ls -q | grep -qx "registry.k8s.io/${img}:{{ kube_upgrade_version }}"; then
+        {{ bin_dir }}/ctr -n=k8s.io images tag --force "registry.k8s.io/${img}:{{ kube_upgrade_version }}" "k8s.gcr.io/${img}:{{ kube_upgrade_version }}"
+      fi
+    done
+    if {{ bin_dir }}/ctr -n=k8s.io images ls -q | grep -qx "k8s.gcr.io/pause:{{ pause_version }}"; then
+      {{ bin_dir }}/ctr -n=k8s.io images tag --force "k8s.gcr.io/pause:{{ pause_version }}" "registry.k8s.io/pause:{{ pause_version }}"
+      {{ bin_dir }}/ctr -n=k8s.io images tag --force "k8s.gcr.io/pause:{{ pause_version }}" "{{ sandbox_image }}"
+    elif {{ bin_dir }}/ctr -n=k8s.io images ls -q | grep -qx "registry.k8s.io/pause:{{ pause_version }}"; then
+      {{ bin_dir }}/ctr -n=k8s.io images tag --force "registry.k8s.io/pause:{{ pause_version }}" "k8s.gcr.io/pause:{{ pause_version }}"
+      {{ bin_dir }}/ctr -n=k8s.io images tag --force "registry.k8s.io/pause:{{ pause_version }}" "{{ sandbox_image }}"
+    fi
+  args:
+    executable: /bin/bash
+  when: container_runtime == 'containerd' and inventory_hostname in (groups['kube-master'] + groups['kube-worker'] + groups['new-worker'])
 
 - include_tasks: common.yml
   when: inventory_hostname in (groups['kube-master'] + groups['kube-worker'] + groups['new-worker'])

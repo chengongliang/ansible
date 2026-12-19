@@ -1,5 +1,21 @@
 - include_tasks: centos.yml
 
+- name: Strip deprecated --network-plugin=cni from kubeadm-flags.env for K8s >= 1.24
+  shell: |
+    if [ -f /var/lib/kubelet/kubeadm-flags.env ]; then
+      sed -i 's/--network-plugin=cni//g' /var/lib/kubelet/kubeadm-flags.env
+    fi
+  when: kube_upgrade_version is version('v1.24.0', '>=')
+
+- name: Strip removed --container-runtime=remote flag for K8s >= 1.27
+  shell: |
+    for f in /etc/sysconfig/kubelet /etc/default/kubelet /var/lib/kubelet/kubeadm-flags.env; do
+      if [ -f "$f" ]; then
+        sed -i 's/--container-runtime=remote//g' "$f"
+      fi
+    done
+  when: kube_upgrade_version is version('v1.27.0', '>=')
+
 - name: Config kublet
   lineinfile:
     path: /var/lib/kubelet/config.yaml
@@ -15,6 +31,13 @@
     name: kubelet
     state: restarted
     enabled: yes
+
+- name: Wait for kubelet service to become active
+  shell: "systemctl is-active kubelet"
+  register: kubelet_active
+  until: kubelet_active.stdout == "active"
+  retries: 12
+  delay: 5
 
 - name: Update kubectl command line auto-completion
   shell: "kubectl completion bash > /usr/share/bash-completion/completions/kubectl"

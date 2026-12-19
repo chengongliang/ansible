@@ -1,0 +1,11 @@
+- hosts: upgrade-target
+  serial: "{{ upgrade_serial | default(1) }}"
+  tasks:
+    - name: Upgrade container runtime on target node if needed
+      include_role:
+        name: "{{ 'prepare/docker' if container_runtime == 'docker' else 'prepare/containerd' }}"
+      when: upgrade_runtime | default(false) | bool
+
+    - name: Upgrade Kubernetes binaries, config and kubelet on target node
+      include_role:
+        name: upgrade

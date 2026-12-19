@@ -1,0 +1,4 @@
+- hosts: upgrade-target
+  serial: 1
+  roles:
+    - etcd

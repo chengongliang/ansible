@@ -1,0 +1,285 @@
+- name: Check whether containerd is already active and configured for kubelet
+  shell: |
+    if systemctl is-active --quiet containerd && \
+       (grep -q 'containerd.sock' /etc/sysconfig/kubelet 2>/dev/null || grep -q 'containerd.sock' /etc/default/kubelet 2>/dev/null) && \
+       ! systemctl is-active --quiet docker; then
+      echo "MIGRATED"
+    else
+      echo "NEED_MIGRATE"
+    fi
+  register: runtime_migrate_state
+  changed_when: false
+
+- name: Perform Docker to containerd migration on node
+  block:
+    - name: Load required kernel modules for containerd
+      shell: |
+        modprobe overlay || true
+        modprobe br_netfilter || true
+      changed_when: false
+
+    - name: Ensure containerd and tool staging directories exist
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      with_items:
+        - "{{ bin_dir }}"
+        - /etc/containerd
+        - "{{ containerd_storage_dir }}"
+        - "{{ base_dir }}/containerd"
+        - "{{ base_dir }}/crictl"
+        - "{{ base_dir }}/runc"
+        - "{{ base_dir }}/k8s"
+
+    - name: Download containerd tarball
+      get_url:
+        validate_certs: no
+        url: "{{ containerd_download_url }}"
+        dest: "{{ base_dir }}/containerd/"
+        timeout: "{{ download_timeout_online }}"
+
+    - name: Unarchive containerd tarball
+      unarchive:
+        src: "{{ base_dir }}/containerd/containerd-{{ containerd_version }}-linux-{{ architectures }}.tar.gz"
+        dest: "{{ base_dir }}/containerd"
+        remote_src: yes
+
+    - name: Download crictl tarball
+      get_url:
+        validate_certs: no
+        url: "{{ crictl_download_url }}"
+        dest: "{{ base_dir }}/crictl/"
+        timeout: "{{ download_timeout_online }}"
+
+    - name: Unarchive crictl tarball
+      unarchive:
+        src: "{{ base_dir }}/crictl/crictl-{{ crictl_version }}-linux-{{ architectures }}.tar.gz"
+        dest: "{{ base_dir }}/crictl"
+        remote_src: yes
+
+    - name: Download runc binary
+      get_url:
+        validate_certs: no
+        url: "{{ runc_download_url }}"
+        dest: "{{ base_dir }}/runc/"
+        timeout: "{{ download_timeout_online }}"
+
+    - name: Export cached local infrastructure images from Docker before stopping Docker
+      shell: |
+        set -euo pipefail
+        STAGE_DIR="{{ base_dir }}/k8s"
+        if [ -d /data ]; then
+          STAGE_DIR="/data/ko-migrate-tmp"
+          mkdir -p "$STAGE_DIR"
+        fi
+        OUT_TAR="${STAGE_DIR}/docker-infra-images.tar"
+        rm -f "$OUT_TAR"
+        DOCKER_BIN=$(command -v docker || echo "{{ bin_dir }}/docker")
+        if systemctl is-active --quiet docker && [ -x "$DOCKER_BIN" ]; then
+          IMGS=$("$DOCKER_BIN" images --format '{{ "{{" }}.Repository{{ "}}" }}:{{ "{{" }}.Tag{{ "}}" }}' \
+            | grep -E '^({{ dns_repository_hostname }}|{{ registry_hostname }}|calico/|coredns/|quay\.io/ceph|registry\.lank8s\.cn/|rook/ceph:|juicedata/|velero/|kubeedge/|busybox:latest$)' \
+            | grep -v '<none>' | sort -u || true)
+          if [ -n "$IMGS" ]; then
+            echo "Exporting cached infra images to ${OUT_TAR}:"
+            echo "$IMGS"
+            "$DOCKER_BIN" save -o "$OUT_TAR" $IMGS
+          fi
+        fi
+      args:
+        executable: /bin/bash
+
+    - name: Stop kubelet service before switching runtime
+      service:
+        name: kubelet
+        state: stopped
+
+    - name: Stop all running Docker containers before disabling Docker (handles live-restore)
+      shell: |
+        DOCKER_BIN=$(command -v docker || echo "{{ bin_dir }}/docker")
+        if systemctl is-active --quiet docker && [ -x "$DOCKER_BIN" ]; then
+          CIDS=$("$DOCKER_BIN" ps -q || true)
+          if [ -n "$CIDS" ]; then
+            "$DOCKER_BIN" stop -t 10 $CIDS || "$DOCKER_BIN" kill $CIDS || true
+          fi
+        fi
+      args:
+        executable: /bin/bash
+      ignore_errors: true
+
+    - name: Stop and disable Docker services and clean up any orphan moby shims
+      shell: |
+        systemctl stop docker.socket docker.service || true
+        systemctl disable docker.socket docker.service || true
+        SHIMS=$(ps -ef | awk '/containerd-shim.*-namespace moby/ && !/awk/ {print $2}' || true)
+        if [ -n "$SHIMS" ]; then
+          for pid in $SHIMS; do
+            pkill -TERM -P "$pid" 2>/dev/null || true
+            kill -TERM "$pid" 2>/dev/null || true
+          done
+          sleep 2
+          for pid in $SHIMS; do
+            pkill -KILL -P "$pid" 2>/dev/null || true
+            kill -KILL "$pid" 2>/dev/null || true
+          done
+        fi
+        for dpid in $(ps -ef | awk '/[c]ontainerd --config \/var\/run\/docker\/containerd\/containerd\.toml/ {print $2}' || true); do
+          kill -TERM "$dpid" 2>/dev/null || true
+        done
+      args:
+        executable: /bin/bash
+      ignore_errors: true
+
+    - name: Install containerd, crictl and runc binaries
+      shell: |
+        set -euo pipefail
+        cp -f {{ base_dir }}/containerd/bin/* {{ bin_dir }}/
+        cp -f {{ base_dir }}/crictl/crictl {{ bin_dir }}/crictl
+        cp -f {{ base_dir }}/runc/runc.{{ architectures }} {{ bin_dir }}/runc
+        chmod 0755 {{ bin_dir }}/containerd {{ bin_dir }}/ctr {{ bin_dir }}/containerd-shim-runc-v2 {{ bin_dir }}/crictl {{ bin_dir }}/runc
+      args:
+        executable: /bin/bash
+
+    - name: Render containerd v2 config.toml
+      template:
+        src: "{{ (role_path + '/../prepare/containerd/templates/config.toml.j2') | realpath }}"
+        dest: /etc/containerd/config.toml
+        mode: "0644"
+
+    - name: Render containerd systemd unit
+      template:
+        src: "{{ (role_path + '/../prepare/containerd/templates/containerd.service.j2') | realpath }}"
+        dest: /etc/systemd/system/containerd.service
+        mode: "0644"
+
+    - name: Render crictl configuration
+      template:
+        src: "{{ (role_path + '/../prepare/containerd/templates/crictl.yaml.j2') | realpath }}"
+        dest: /etc/crictl.yaml
+        mode: "0644"
+
+    - name: Enable and start containerd service
+      systemd:
+        name: containerd
+        daemon_reload: yes
+        enabled: yes
+        state: restarted
+
+    - name: Wait for containerd CRI endpoint readiness
+      shell: "{{ bin_dir }}/crictl info >/dev/null"
+      register: crictl_check
+      until: crictl_check.rc == 0
+      retries: 12
+      delay: 3
+
+    - name: Preload master control-plane images into containerd k8s.io namespace
+      block:
+        - name: Download master core image tars
+          get_url:
+            validate_certs: no
+            url: "{{ item }}"
+            dest: "{{ base_dir }}/k8s/"
+            timeout: "{{ download_timeout_online }}"
+          with_items:
+            - "{{ kube_controller_manager_download_url }}"
+            - "{{ kube_apiserver_download_url }}"
+            - "{{ kube_scheduler_download_url }}"
+
+        - name: Import master core images into containerd
+          shell: "{{ bin_dir }}/ctr -n=k8s.io images import {{ base_dir }}/k8s/{{ item }}"
+          with_items:
+            - kube-controller-manager.tar
+            - kube-apiserver.tar
+            - kube-scheduler.tar
+      when: inventory_hostname in groups['kube-master']
+
+    - name: Preload pause and kube-proxy images into containerd k8s.io namespace
+      block:
+        - name: Download pause and kube-proxy tars
+          get_url:
+            validate_certs: no
+            url: "{{ item }}"
+            dest: "{{ base_dir }}/k8s/"
+            timeout: "{{ download_timeout_online }}"
+          with_items:
+            - "{{ kube_proxy_download_url }}"
+            - "{{ pause_download_url }}"
+
+        - name: Import pause and kube-proxy into containerd
+          shell: "{{ bin_dir }}/ctr -n=k8s.io images import {{ base_dir }}/k8s/{{ item }}"
+          with_items:
+            - kube-proxy.tar
+            - pause.tar
+
+    - name: Import exported local Docker infrastructure images into containerd k8s.io namespace
+      shell: |
+        set -euo pipefail
+        for f in /data/ko-migrate-tmp/docker-infra-images.tar "{{ base_dir }}/k8s/docker-infra-images.tar"; do
+          if [ -s "$f" ]; then
+            echo "Importing cached infra images from $f"
+            {{ bin_dir }}/ctr -n=k8s.io images import "$f"
+            rm -f "$f"
+          fi
+        done
+        for img in kube-apiserver kube-controller-manager kube-scheduler kube-proxy; do
+          if {{ bin_dir }}/ctr -n=k8s.io images ls -q | grep -qx "k8s.gcr.io/${img}:{{ kube_version }}"; then
+            {{ bin_dir }}/ctr -n=k8s.io images tag --force "k8s.gcr.io/${img}:{{ kube_version }}" "registry.k8s.io/${img}:{{ kube_version }}"
+          elif {{ bin_dir }}/ctr -n=k8s.io images ls -q | grep -qx "registry.k8s.io/${img}:{{ kube_version }}"; then
+            {{ bin_dir }}/ctr -n=k8s.io images tag --force "registry.k8s.io/${img}:{{ kube_version }}" "k8s.gcr.io/${img}:{{ kube_version }}"
+          fi
+        done
+        if {{ bin_dir }}/ctr -n=k8s.io images ls -q | grep -qx "k8s.gcr.io/pause:{{ pause_version }}"; then
+          {{ bin_dir }}/ctr -n=k8s.io images tag --force "k8s.gcr.io/pause:{{ pause_version }}" "registry.k8s.io/pause:{{ pause_version }}"
+          {{ bin_dir }}/ctr -n=k8s.io images tag --force "k8s.gcr.io/pause:{{ pause_version }}" "{{ sandbox_image }}"
+        elif {{ bin_dir }}/ctr -n=k8s.io images ls -q | grep -qx "registry.k8s.io/pause:{{ pause_version }}"; then
+          {{ bin_dir }}/ctr -n=k8s.io images tag --force "registry.k8s.io/pause:{{ pause_version }}" "k8s.gcr.io/pause:{{ pause_version }}"
+          {{ bin_dir }}/ctr -n=k8s.io images tag --force "registry.k8s.io/pause:{{ pause_version }}" "{{ sandbox_image }}"
+        fi
+      args:
+        executable: /bin/bash
+
+    - name: Update kubelet extra args for containerd (RHEL/CentOS family)
+      template:
+        src: "{{ (role_path + '/../prepare/kubernetes/templates/kubelet.config.j2') | realpath }}"
+        dest: /etc/sysconfig/kubelet
+        mode: "0644"
+      when: ansible_distribution in [ "CentOS", "RedHat", "EulerOS", "openEuler", "Kylin Linux Advanced Server" ]
+
+    - name: Update kubelet extra args for containerd (Ubuntu/Debian family)
+      template:
+        src: "{{ (role_path + '/../prepare/kubernetes/templates/kubelet.config.j2') | realpath }}"
+        dest: /etc/default/kubelet
+        mode: "0644"
+      when: ansible_distribution in [ "Ubuntu", "Debian", "Kylin" ]
+
+    - name: Update kubeadm-flags.env and kubeadm-config.yaml CRI socket to containerd
+      shell: |
+        if [ -f /var/lib/kubelet/kubeadm-flags.env ]; then
+          sed -i 's|/var/run/dockershim.sock|unix:///run/containerd/containerd.sock|g' /var/lib/kubelet/kubeadm-flags.env
+          sed -i 's/--network-plugin=cni//g' /var/lib/kubelet/kubeadm-flags.env
+        fi
+        if [ -f /etc/kubernetes/kubeadm-config.yaml ]; then
+          sed -i 's|/var/run/dockershim.sock|unix:///run/containerd/containerd.sock|g' /etc/kubernetes/kubeadm-config.yaml
+        fi
+        if [ -f /var/lib/kubelet/config.yaml ]; then
+          if grep -q '^serializeImagePulls:' /var/lib/kubelet/config.yaml; then
+            sed -i 's/^serializeImagePulls:.*/serializeImagePulls: false/' /var/lib/kubelet/config.yaml
+          else
+            echo "serializeImagePulls: false" >> /var/lib/kubelet/config.yaml
+          fi
+        fi
+
+    - name: Restart kubelet service on containerd
+      systemd:
+        name: kubelet
+        daemon_reload: yes
+        enabled: yes
+        state: restarted
+
+    - name: Wait for kubelet service to become active
+      shell: "systemctl is-active kubelet"
+      register: kubelet_check
+      until: kubelet_check.stdout == "active"
+      retries: 12
+      delay: 5
+  when: runtime_migrate_state.stdout != "MIGRATED"
