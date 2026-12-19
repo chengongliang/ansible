@@ -5,6 +5,15 @@ metadata:
   name: ko-admin
   namespace: kube-system
 ---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ko-admin-token
+  namespace: kube-system
+  annotations:
+    kubernetes.io/service-account.name: ko-admin
+type: kubernetes.io/service-account-token
+---
 kind: ClusterRoleBinding
 apiVersion: rbac.authorization.k8s.io/v1
 metadata:

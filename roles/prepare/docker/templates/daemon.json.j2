@@ -1,10 +1,10 @@
 {
-{% if docker_mirror_registry == "enable" %}
+{% if docker_mirror_registry == "enable" and (docker_hub_mirrors | default([])) | length > 0 %}
   "registry-mirrors": [
-    "https://docker.mirrors.ustc.edu.cn",
-    "https://reg-mirror.qiniu.com",
-    "https://hub-mirror.c.163.com"
-  ], 
+{% for mirror in docker_hub_mirrors %}
+    "{{ mirror }}"{% if not loop.last %},{% endif %}
+{% endfor %}
+  ],
 {% endif %}
 {% if docker_remote_api == "enable" %}
   "hosts": ["tcp://0.0.0.0:2376", "unix:///var/run/docker.sock"],

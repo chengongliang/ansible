@@ -2,12 +2,28 @@
   file:
     name: "/etc/kubernetes/backup/etcd"
     state: directory
+  tags:
+    - snapshot
 
 - name: Backup etcd database
-  shell: "cd /etc/kubernetes/backup/etcd && \
-      ETCDCTL_API=3 {{ bin_dir }}/etcdctl snapshot save {{ etcd_snapshot_name }}"
+  shell: |
+    set -euo pipefail
+    cd /etc/kubernetes/backup/etcd
+    rm -f "{{ etcd_snapshot_name }}.tmp"
+    ETCDCTL_API=3 {{ bin_dir }}/etcdctl snapshot save "{{ etcd_snapshot_name }}.tmp"
+    if [ -x "{{ bin_dir }}/etcdutl" ]; then
+      {{ bin_dir }}/etcdutl snapshot status "{{ etcd_snapshot_name }}.tmp"
+    else
+      ETCDCTL_API=3 {{ bin_dir }}/etcdctl snapshot status "{{ etcd_snapshot_name }}.tmp"
+    fi
+    mv -f "{{ etcd_snapshot_name }}.tmp" "{{ etcd_snapshot_name }}"
+    chmod 0644 "{{ etcd_snapshot_name }}"
+  args:
+    executable: /bin/bash
+  tags:
+    - snapshot
 
-- name: Fetch backup file
+- name: Fetch backup file (legacy fallback when called without snapshot tag)
   fetch:
     src: "/etc/kubernetes/backup/etcd/{{ etcd_snapshot_name }}"
     dest: "/var/ko/data/backup/{{ cluster_name }}/{{ etcd_snapshot_name }}"
@@ -15,5 +31,10 @@
 
 - name: Remove etcd temp backup file
   file:
-    name: "/etc/kubernetes/backup/etcd/{{ etcd_snapshot_name }}"
+    name: "/etc/kubernetes/backup/etcd/{{ item }}"
     state: absent
+  with_items:
+    - "{{ etcd_snapshot_name }}"
+    - "{{ etcd_snapshot_name }}.tmp"
+  tags:
+    - cleanup

@@ -2,5 +2,9 @@
 KUBELET_EXTRA_ARGS=--node-ip={{ CURRENT_HOST_IP }} --cgroup-driver={{ cgroup_driver }}
 {% endif %}
 {% if container_runtime == "containerd" %}
+{% if (kube_upgrade_version | default(kube_version)) is version('v1.27.0', '>=') %}
+KUBELET_EXTRA_ARGS=--node-ip={{ CURRENT_HOST_IP }} --container-runtime-endpoint=unix:///run/containerd/containerd.sock
+{% else %}
 KUBELET_EXTRA_ARGS=--node-ip={{ CURRENT_HOST_IP }} --container-runtime=remote --container-runtime-endpoint=unix:///run/containerd/containerd.sock
+{% endif %}
 {% endif %}
