@@ -40,8 +40,11 @@
 - name: Copy the containerd binaries to env
   shell: |
     set -euo pipefail
-    cp -f {{ base_dir }}/containerd/bin/* {{ bin_dir }}/
-    chmod 0755 {{ bin_dir }}/containerd {{ bin_dir }}/ctr {{ bin_dir }}/containerd-shim-runc-v2
+    for bin in {{ base_dir }}/containerd/bin/*; do
+      [ -f "$bin" ] || continue
+      cp --remove-destination "$bin" "{{ bin_dir }}/$(basename "$bin")"
+      chmod 0755 "{{ bin_dir }}/$(basename "$bin")"
+    done
   args:
     executable: /bin/bash
   tags: upgrade

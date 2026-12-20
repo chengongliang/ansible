@@ -61,6 +61,16 @@
         sed -i 's/experimental-cluster-signing-duration:/cluster-signing-duration:/g' /etc/kubernetes/kubeadm-config.yaml
       when: kube_upgrade_version is version('v1.25.0', '>=')
 
+    - name: Remove pod-eviction-timeout and apiserver-count flags for K8s >= 1.27
+      lineinfile:
+        path: /etc/kubernetes/kubeadm-config.yaml
+        regexp: "{{ item }}"
+        state: absent
+      with_items:
+        - '^\s*pod-eviction-timeout:'
+        - '^\s*apiserver-count:'
+      when: kube_upgrade_version is version('v1.27.0', '>=')
+
     - name: Switch imageRepository from k8s.gcr.io to registry.k8s.io for K8s >= 1.25
       replace:
         path: /etc/kubernetes/kubeadm-config.yaml

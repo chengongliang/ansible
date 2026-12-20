@@ -2,7 +2,7 @@
 crictl_version: "v1.28.0"
 runc_version: "v1.1.12"
 effective_kube_version: "{{ kube_upgrade_version | default(kube_version) }}"
-pause_version: "{% if effective_kube_version is version('v1.22.0', '<=') %}3.2{% elif effective_kube_version is version('v1.23.0', '<') %}3.5{% elif effective_kube_version is version('v1.24.0', '<') %}3.6{% elif effective_kube_version is version('v1.25.0', '<') %}3.7{% elif effective_kube_version is version('v1.27.0', '<') %}3.8{% elif effective_kube_version is version('v1.31.0', '<') %}3.9{% else %}3.10{% endif %}"
+pause_version: "{% if effective_kube_version is version('v1.22.0', '<=') %}3.2{% elif effective_kube_version is version('v1.23.0', '<') %}3.5{% elif effective_kube_version is version('v1.24.0', '<') %}3.6{% elif effective_kube_version is version('v1.25.0', '<') %}3.7{% elif effective_kube_version is version('v1.26.0', '<') %}3.8{% elif effective_kube_version is version('v1.31.0', '<') %}3.9{% else %}3.10{% endif %}"
 kube_image_registry: "{% if effective_kube_version is version('v1.25.0', '<') %}k8s.gcr.io{% else %}registry.k8s.io{% endif %}"
 busybox_version: "1.28"
 cni_version: "v1.3.0"

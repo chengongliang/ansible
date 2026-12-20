@@ -7,11 +7,14 @@
     fi
   when: kube_upgrade_version is version('v1.24.0', '>=')
 
-- name: Strip removed --container-runtime=remote flag for K8s >= 1.27
+- name: Strip removed --container-runtime=remote and deprecated --pod-infra-container-image flags for K8s >= 1.27
   shell: |
     for f in /etc/sysconfig/kubelet /etc/default/kubelet /var/lib/kubelet/kubeadm-flags.env; do
       if [ -f "$f" ]; then
         sed -i 's/--container-runtime=remote//g' "$f"
+        {% if container_runtime == 'containerd' %}
+        sed -i -E 's/--pod-infra-container-image=[^"[:space:]]+//g' "$f"
+        {% endif %}
       fi
     done
   when: kube_upgrade_version is version('v1.27.0', '>=')
