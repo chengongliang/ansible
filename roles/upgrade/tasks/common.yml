@@ -154,8 +154,11 @@
       args:
         executable: /bin/bash
       when: >
-        (kube_upgrade_version is version('v1.22.0', '>=') and kube_upgrade_version is version('v1.31.0', '<') and current_kubeadm_api.stdout != 'kubeadm.k8s.io/v1beta3') or
-        (kube_upgrade_version is version('v1.31.0', '>=') and current_kubeadm_api.stdout != 'kubeadm.k8s.io/v1beta4')
+        ((upgrade_node_role is defined and upgrade_node_role == 'first-master') or
+         (upgrade_node_role is not defined and inventory_hostname == groups['kube-master'][0])) and (
+          (kube_upgrade_version is version('v1.22.0', '>=') and kube_upgrade_version is version('v1.31.0', '<') and current_kubeadm_api.stdout != 'kubeadm.k8s.io/v1beta3') or
+          (kube_upgrade_version is version('v1.31.0', '>=') and current_kubeadm_api.stdout != 'kubeadm.k8s.io/v1beta4')
+        )
   when: kubeadm_config_stat.stat.exists
 
 - name: Clean deprecated udpIdleTimeout from kube-system/kube-proxy ConfigMap for K8s >= 1.29
