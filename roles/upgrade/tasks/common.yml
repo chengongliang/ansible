@@ -252,7 +252,15 @@
     CUR_API=$(grep -m1 '^apiVersion:' "$WORK" | awk '{print $2}' || true)
     if [ "$CUR_API" = "kubeadm.k8s.io/v1beta3" ]; then
       {{ bin_dir }}/kubeadm config migrate --old-config="$WORK" --new-config="${WORK}.migrated"
-      mv -f "${WORK}.migrated" "$WORK"
+      # `kubeadm config migrate` may emit multiple documents (e.g. InitConfiguration + ClusterConfiguration);
+      # kube-system/kubeadm-config data.ClusterConfiguration MUST contain only the ClusterConfiguration document.
+      awk '
+        BEGIN { RS="\n---[[:space:]]*\n"; ORS="" }
+        /kind:[[:space:]]*ClusterConfiguration/ { print $0 "\n"; exit }
+      ' "${WORK}.migrated" > "$WORK"
+      if [ ! -s "$WORK" ]; then
+        mv -f "${WORK}.migrated" "$WORK"
+      fi
     fi
     {% endif %}
 
