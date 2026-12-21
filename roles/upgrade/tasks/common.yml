@@ -25,10 +25,19 @@
 
 - name: Compute kubeadm ignore-preflight-errors list for target version and host cgroup mode
   set_fact:
+    _ignore_sys_verify: >-
+      {{
+        (kube_upgrade_version is version('v1.35.0', '>=') and host_cgroup_version_cmd.stdout == 'v1' and (allow_cgroup_v1 | default(false) | bool))
+        or
+        (kube_upgrade_version is version('v1.33.0', '>=') and (ansible_kernel | default('5.0')).split('-')[0] is version('4.19', '<') and (kube_upgrade_version is version('v1.35.0', '<') or (allow_cgroup_v1 | default(false) | bool)))
+      }}
+
+- name: Build kubeadm ignore-preflight-errors arguments
+  set_fact:
     upgrade_ignore_preflight_errors: >-
-      CoreDNSUnsupportedPlugins,CoreDNSMigration,CreateJob{% if kube_upgrade_version is version('v1.35.0', '>=') and host_cgroup_version_cmd.stdout == 'v1' and (allow_cgroup_v1 | default(false) | bool) %},SystemVerification{% endif %}
+      CoreDNSUnsupportedPlugins,CoreDNSMigration,CreateJob{% if _ignore_sys_verify | bool %},SystemVerification{% endif %}
     upgrade_node_ignore_preflight_flag: >-
-      {% if kube_upgrade_version is version('v1.35.0', '>=') and host_cgroup_version_cmd.stdout == 'v1' and (allow_cgroup_v1 | default(false) | bool) %}--ignore-preflight-errors=SystemVerification{% else %}{% endif %}
+      {% if _ignore_sys_verify | bool %}--ignore-preflight-errors=SystemVerification{% else %}{% endif %}
 
 - name: Check kubeadm-config.yaml existence
   stat:
