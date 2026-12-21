@@ -11,6 +11,7 @@
   with_items:
   - "{{ bin_dir }}"
   - "/etc/containerd"
+  - "/etc/containerd/certs.d"
 
 - name: Load kernel module overlay
   modprobe: name=overlay state=present
@@ -33,10 +34,10 @@
 - name: Unarchive containerd file
   unarchive:
     src: "{{ base_dir }}/containerd/containerd-{{ containerd_version }}-linux-{{ architectures }}.tar.gz"
-    dest: "{{ base_dir}}/containerd"
+    dest: "{{ base_dir }}/containerd"
     remote_src: yes
   tags: upgrade
-  
+
 - name: Copy the containerd binaries to env
   shell: |
     set -euo pipefail
@@ -59,15 +60,16 @@
 - name: Unarchive crictl file
   unarchive:
     src: "{{ base_dir }}/crictl/crictl-{{ crictl_version }}-linux-{{ architectures }}.tar.gz"
-    dest: "{{ base_dir}}/crictl"
+    dest: "{{ base_dir }}/crictl"
     remote_src: yes
 
-- name: Copy the crictl file to env
-  copy:
-    src: "{{ base_dir}}/crictl/crictl"
-    dest: "{{ bin_dir }}/"
-    remote_src: yes
-    mode: "0755"
+- name: Copy the crictl file to env atomically
+  shell: |
+    set -euo pipefail
+    cp --remove-destination "{{ base_dir }}/crictl/crictl" "{{ bin_dir }}/crictl"
+    chmod 0755 "{{ bin_dir }}/crictl"
+  args:
+    executable: /bin/bash
 
 - name: Download runc file
   get_url:
@@ -76,15 +78,79 @@
     dest: "{{ base_dir }}/runc"
     timeout: "{{ download_timeout_online }}"
 
-- name: Copy runc file
-  copy:
-    src: "{{ base_dir}}/runc/runc.{{ architectures }}"
-    dest: "{{ bin_dir }}/runc"
-    remote_src: yes
-    mode: "0755"
+- name: Copy runc file atomically
+  shell: |
+    set -euo pipefail
+    cp --remove-destination "{{ base_dir }}/runc/runc.{{ architectures }}" "{{ bin_dir }}/runc"
+    chmod 0755 "{{ bin_dir }}/runc"
+  args:
+    executable: /bin/bash
 
-- name: Create containerd configuration file
-  template: src=config.toml.j2 dest=/etc/containerd/config.toml
+- name: Configure containerd v2+ certs.d registry mirrors
+  shell: |
+    set -euo pipefail
+    mkdir -p \
+      "/etc/containerd/certs.d/docker.io" \
+      "/etc/containerd/certs.d/{{ registry_hostname }}:{{ registry_port }}" \
+      "/etc/containerd/certs.d/{{ registry_hostname }}:{{ registry_hosted_port }}" \
+      "/etc/containerd/certs.d/{{ dns_repository_hostname }}:{{ registry_port }}" \
+      "/etc/containerd/certs.d/{{ dns_repository_hostname }}:{{ registry_hosted_port }}"
+
+    cat > /etc/containerd/certs.d/docker.io/hosts.toml <<'EOF'
+    server = "https://registry-1.docker.io"
+    {% for mirror in (docker_hub_mirrors | default([])) %}
+    [host."{{ mirror }}"]
+      capabilities = ["pull", "resolve"]
+      skip_verify = true
+    {% endfor %}
+    EOF
+
+    cat > "/etc/containerd/certs.d/{{ registry_hostname }}:{{ registry_port }}/hosts.toml" <<'EOF'
+    server = "http://{{ registry_hostname }}:{{ registry_port }}"
+    [host."http://{{ registry_hostname }}:{{ registry_port }}"]
+      capabilities = ["pull", "resolve", "push"]
+      skip_verify = true
+    EOF
+
+    cat > "/etc/containerd/certs.d/{{ registry_hostname }}:{{ registry_hosted_port }}/hosts.toml" <<'EOF'
+    server = "http://{{ registry_hostname }}:{{ registry_hosted_port }}"
+    [host."http://{{ registry_hostname }}:{{ registry_hosted_port }}"]
+      capabilities = ["pull", "resolve", "push"]
+      skip_verify = true
+    EOF
+
+    cat > "/etc/containerd/certs.d/{{ dns_repository_hostname }}:{{ registry_port }}/hosts.toml" <<'EOF'
+    server = "http://{{ registry_hostname }}:{{ registry_port }}"
+    [host."http://{{ registry_hostname }}:{{ registry_port }}"]
+      capabilities = ["pull", "resolve", "push"]
+      skip_verify = true
+    EOF
+
+    cat > "/etc/containerd/certs.d/{{ dns_repository_hostname }}:{{ registry_hosted_port }}/hosts.toml" <<'EOF'
+    server = "http://{{ registry_hostname }}:{{ registry_hosted_port }}"
+    [host."http://{{ registry_hostname }}:{{ registry_hosted_port }}"]
+      capabilities = ["pull", "resolve", "push"]
+      skip_verify = true
+    EOF
+  args:
+    executable: /bin/bash
+  when: (containerd_version is version('2.0.0', '>=')) and (ENABLE_MIRROR_REGISTRY | default(true) | bool)
+  tags: upgrade
+
+- name: Render staged containerd configuration file
+  template:
+    src: config.toml.j2
+    dest: /etc/containerd/config.toml.new
+    mode: "0644"
+  tags: upgrade
+
+- name: Validate and atomically activate containerd configuration file
+  shell: |
+    set -euo pipefail
+    {{ bin_dir }}/containerd -c /etc/containerd/config.toml.new config dump >/dev/null
+    mv -f /etc/containerd/config.toml.new /etc/containerd/config.toml
+  args:
+    executable: /bin/bash
   tags: upgrade
 
 - name: Create systemd unit file

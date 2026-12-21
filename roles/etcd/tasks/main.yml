@@ -3,6 +3,24 @@
   with_items:
   - "{{ etcd_data_dir }}"
 
+- name: Detect currently installed etcd version
+  shell: |
+    if [ -x "{{ bin_dir }}/etcd" ]; then
+      {{ bin_dir }}/etcd --version 2>/dev/null | awk '/^etcd Version:/ {print $3; exit}' || true
+    fi
+  register: current_etcd_version_cmd
+  changed_when: false
+  tags: upgrade
+
+- name: Enforce etcd >= v3.5.24 prerequisite before upgrading to etcd >= v3.6.0
+  fail:
+    msg: "Refusing unsafe etcd jump from v{{ current_etcd_version_cmd.stdout }} to {{ etcd_version }}; upgrade through etcd >= v3.5.24 (recommended v3.5.37) first."
+  when: >
+    etcd_version is version('v3.6.0', '>=') and
+    current_etcd_version_cmd.stdout | default('') | length > 0 and
+    ('v' + current_etcd_version_cmd.stdout) is version('v3.5.24', '<')
+  tags: upgrade
+
 - name: Download etcd file
   get_url:
     validate_certs: no
@@ -18,15 +36,43 @@
     remote_src: yes
   tags: upgrade
 
-- name: Copy etcd file
-  copy:
-    src: "{{ base_dir}}/etcd-{{ etcd_version }}-linux-{{ architectures }}/{{ item }}"
-    dest: "{{ bin_dir }}/"
-    remote_src: yes
-    mode: "0755"
-  with_items:
-  - etcd
-  - etcdctl
+- name: Check v2store cleanliness before upgrading etcd from 3.5 to 3.6+
+  shell: |
+    set -euo pipefail
+    ETCDUTL_BIN=""
+    if [ -x "{{ base_dir }}/etcd-{{ etcd_version }}-linux-{{ architectures }}/etcdutl" ]; then
+      ETCDUTL_BIN="{{ base_dir }}/etcd-{{ etcd_version }}-linux-{{ architectures }}/etcdutl"
+    elif [ -x "{{ bin_dir }}/etcdutl" ]; then
+      ETCDUTL_BIN="{{ bin_dir }}/etcdutl"
+    fi
+    if [ -n "$ETCDUTL_BIN" ] && [ -d "{{ etcd_data_dir }}/member" ] && "$ETCDUTL_BIN" check v2store --help >/dev/null 2>&1; then
+      systemctl stop etcd || true
+      if ! "$ETCDUTL_BIN" check v2store --data-dir="{{ etcd_data_dir }}"; then
+        systemctl start etcd || true
+        echo "ERROR: legacy v2store custom content detected; aborting etcd {{ etcd_version }} upgrade." >&2
+        exit 1
+      fi
+    fi
+  args:
+    executable: /bin/bash
+  when: >
+    etcd_version is version('v3.6.0', '>=') and
+    current_etcd_version_cmd.stdout | default('') | length > 0 and
+    ('v' + current_etcd_version_cmd.stdout) is version('v3.6.0', '<')
+  tags: upgrade
+
+- name: Copy etcd, etcdctl, and etcdutl binaries atomically
+  shell: |
+    set -euo pipefail
+    SRC_DIR="{{ base_dir }}/etcd-{{ etcd_version }}-linux-{{ architectures }}"
+    for bin in etcd etcdctl etcdutl; do
+      if [ -f "${SRC_DIR}/${bin}" ]; then
+        cp --remove-destination "${SRC_DIR}/${bin}" "{{ bin_dir }}/${bin}"
+        chmod 0755 "{{ bin_dir }}/${bin}"
+      fi
+    done
+  args:
+    executable: /bin/bash
   tags: upgrade
 
 - block:

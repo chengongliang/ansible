@@ -1,3 +1,47 @@
+{% if containerd_version is version('2.0.0', '>=') %}
+version = 3
+root = "{{ containerd_storage_dir }}"
+state = "/run/containerd"
+oom_score = 0
+
+[grpc]
+  address = "/run/containerd/containerd.sock"
+  uid = 0
+  gid = 0
+  max_recv_message_size = 16777216
+  max_send_message_size = 16777216
+
+[plugins]
+  [plugins."io.containerd.cri.v1.images"]
+    snapshotter = "overlayfs"
+    [plugins."io.containerd.cri.v1.images".pinned_images]
+      sandbox = "{{ sandbox_image }}"
+{% if ENABLE_MIRROR_REGISTRY | default(true) %}
+    [plugins."io.containerd.cri.v1.images".registry]
+      config_path = "/etc/containerd/certs.d"
+{% endif %}
+
+  [plugins."io.containerd.cri.v1.runtime"]
+    enable_selinux = false
+    enable_tls_streaming = false
+    max_container_log_line_size = 16384
+    [plugins."io.containerd.cri.v1.runtime".containerd]
+      default_runtime_name = "runc"
+      [plugins."io.containerd.cri.v1.runtime".containerd.runtimes]
+        [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runc]
+          runtime_type = "io.containerd.runc.v2"
+          [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runc.options]
+            SystemdCgroup = {% if (cgroup_driver | default('systemd')) == 'systemd' %}true{% else %}false{% endif %}
+
+    [plugins."io.containerd.cri.v1.runtime".cni]
+{% if containerd_version is version('2.1.0', '>=') %}
+      bin_dirs = ["{{ cni_bin_dir }}"]
+{% else %}
+      bin_dir = "{{ cni_bin_dir }}"
+{% endif %}
+      conf_dir = "/etc/cni/net.d"
+      conf_template = ""
+{% else %}
 version = 2
 root = "{{ containerd_storage_dir }}"
 state = "/run/containerd"
@@ -53,4 +97,5 @@ oom_score = 0
           insecure_skip_verify = true
         [plugins."io.containerd.grpc.v1.cri".registry.configs."{{ dns_repository_hostname }}:{{ registry_hosted_port }}".tls]
           insecure_skip_verify = true
+{% endif %}
 {% endif %}

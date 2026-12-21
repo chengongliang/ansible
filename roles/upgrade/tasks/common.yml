@@ -2,6 +2,34 @@
   command: "{{ bin_dir }}/kubeadm version -o short"
   register: kubeadm_version_output
 
+- name: Detect host cgroup hierarchy version (v1 vs v2)
+  shell: |
+    if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+      echo "v2"
+    else
+      echo "v1"
+    fi
+  register: host_cgroup_version_cmd
+  changed_when: false
+
+- name: Guard K8s >= 1.35 upgrade on cgroup v1 hosts unless allow_cgroup_v1 is explicitly enabled
+  fail:
+    msg: >-
+      Host {{ inventory_hostname }} is running cgroup v1, which Kubernetes {{ kube_upgrade_version }} (>= v1.35)
+      rejects by default (failCgroupV1=true & SystemVerification). Migrate the host OS to cgroup v2 (kernel >= 5.8)
+      or explicitly pass allow_cgroup_v1=true to apply the temporary failCgroupV1=false override.
+  when: >
+    kube_upgrade_version is version('v1.35.0', '>=') and
+    host_cgroup_version_cmd.stdout == 'v1' and
+    not (allow_cgroup_v1 | default(false) | bool)
+
+- name: Compute kubeadm ignore-preflight-errors list for target version and host cgroup mode
+  set_fact:
+    upgrade_ignore_preflight_errors: >-
+      CoreDNSUnsupportedPlugins,CoreDNSMigration,CreateJob{% if kube_upgrade_version is version('v1.35.0', '>=') and host_cgroup_version_cmd.stdout == 'v1' and (allow_cgroup_v1 | default(false) | bool) %},SystemVerification{% endif %}
+    upgrade_node_ignore_preflight_flag: >-
+      {% if kube_upgrade_version is version('v1.35.0', '>=') and host_cgroup_version_cmd.stdout == 'v1' and (allow_cgroup_v1 | default(false) | bool) %}--ignore-preflight-errors=SystemVerification{% else %}{% endif %}
+
 - name: Check kubeadm-config.yaml existence
   stat:
     path: /etc/kubernetes/kubeadm-config.yaml
@@ -14,96 +42,102 @@
     remote_src: yes
   when: kubeadm_config_stat.stat.exists
 
-- name: Clean deprecated kubeadm-config.yaml parameters for target version
+- name: Clean deprecated kubeadm-config.yaml parameters for target version (v1beta3 & v1beta4 aware)
   block:
-    - name: Remove unused parameter iptables.max
-      lineinfile:
-        path: /etc/kubernetes/kubeadm-config.yaml
-        regexp: 'max:'
-        state: absent
-
-    - name: Remove unused parameter resourceContainer
-      lineinfile:
-        path: /etc/kubernetes/kubeadm-config.yaml
-        regexp: 'resourceContainer:'
-        state: absent
-
-    - name: Remove kubelet-https flag for K8s >= 1.23
-      lineinfile:
-        path: /etc/kubernetes/kubeadm-config.yaml
-        regexp: '^\s*kubelet-https:'
-        state: absent
-      when: kube_upgrade_version is version('v1.23.0', '>=')
-
-    - name: Remove RemoveSelfLink feature-gate and network-plugin for K8s >= 1.24
-      lineinfile:
-        path: /etc/kubernetes/kubeadm-config.yaml
-        regexp: "{{ item }}"
-        state: absent
-      with_items:
-        - 'RemoveSelfLink=false'
-        - '^\s*network-plugin:\s*cni'
-      when: kube_upgrade_version is version('v1.24.0', '>=')
-
-    - name: Preserve live kube-apiserver service-node-port-range in kubeadm-config.yaml
+    - name: Clean deprecated fields and preserve live service-node-port-range in kubeadm-config.yaml
       shell: |
+        set -euo pipefail
+        CFG="/etc/kubernetes/kubeadm-config.yaml"
+
+        remove_arg() {
+          local key="$1" file="$2"
+          awk -v k="$key" '
+            skip_next {
+              if ($0 ~ /^[[:space:]]+value:[[:space:]]*/) { skip_next=0; next }
+              skip_next=0
+            }
+            $0 ~ "^[[:space:]]*" k ":[[:space:]]*" { next }
+            $0 ~ "^[[:space:]]*-[[:space:]]+name:[[:space:]]*\"?" k "\"?[[:space:]]*$" { skip_next=1; next }
+            { print }
+          ' "$file" > "${file}.tmp" && mv -f "${file}.tmp" "$file"
+        }
+
+        preserve_nodeport_range() {
+          local range="$1" file="$2"
+          awk -v r="$range" '
+            in_np && $0 ~ /^[[:space:]]+value:[[:space:]]*/ {
+              sub(/value:[[:space:]]*.*/, "value: " r)
+              in_np=0
+              print
+              next
+            }
+            { in_np=0 }
+            $0 ~ /^[[:space:]]*service-node-port-range:[[:space:]]*/ {
+              sub(/service-node-port-range:[[:space:]]*.*/, "service-node-port-range: " r)
+              print
+              next
+            }
+            $0 ~ /^[[:space:]]*-[[:space:]]+name:[[:space:]]*"?service-node-port-range"?[[:space:]]*$/ {
+              in_np=1
+              print
+              next
+            }
+            { print }
+          ' "$file" > "${file}.tmp" && mv -f "${file}.tmp" "$file"
+        }
+
+        # Always remove obsolete legacy keys
+        sed -i '/^[[:space:]]*max:/d; /^[[:space:]]*resourceContainer:/d' "$CFG"
+
+        # Preserve live kube-apiserver --service-node-port-range
         if [ -f /etc/kubernetes/manifests/kube-apiserver.yaml ]; then
           LIVE_RANGE=$(grep -oE -- '--service-node-port-range=[0-9]+-[0-9]+' /etc/kubernetes/manifests/kube-apiserver.yaml | head -n1 | cut -d= -f2 || true)
           if [ -n "$LIVE_RANGE" ]; then
-            sed -i -E "s|(service-node-port-range:[[:space:]]*).*|\1${LIVE_RANGE}|" /etc/kubernetes/kubeadm-config.yaml
+            preserve_nodeport_range "$LIVE_RANGE" "$CFG"
           fi
         fi
 
-    - name: Remove allow-privileged, PodSecurityPolicy, and rename experimental-cluster-signing-duration for K8s >= 1.25
-      shell: |
-        sed -i '/allow-privileged:/d' /etc/kubernetes/kubeadm-config.yaml
-        sed -i 's/,PodSecurityPolicy//g; s/PodSecurityPolicy,//g; s/PodSecurityPolicy//g' /etc/kubernetes/kubeadm-config.yaml
-        sed -i 's/experimental-cluster-signing-duration:/cluster-signing-duration:/g' /etc/kubernetes/kubeadm-config.yaml
-      when: kube_upgrade_version is version('v1.25.0', '>=')
+        {% if kube_upgrade_version is version('v1.23.0', '>=') %}
+        remove_arg "kubelet-https" "$CFG"
+        {% endif %}
 
-    - name: Remove pod-eviction-timeout and apiserver-count flags for K8s >= 1.27
-      lineinfile:
-        path: /etc/kubernetes/kubeadm-config.yaml
-        regexp: "{{ item }}"
-        state: absent
-      with_items:
-        - '^\s*pod-eviction-timeout:'
-        - '^\s*apiserver-count:'
-      when: kube_upgrade_version is version('v1.27.0', '>=')
+        {% if kube_upgrade_version is version('v1.24.0', '>=') %}
+        sed -i '/RemoveSelfLink=false/d' "$CFG"
+        remove_arg "network-plugin" "$CFG"
+        remove_arg "pod-infra-container-image" "$CFG"
+        {% else %}
+        sed -i -E "s|(^[[:space:]]*pod-infra-container-image:[[:space:]]*).*|\1{{ pod_infra_container_image }}|" "$CFG"
+        {% endif %}
 
-    - name: Switch imageRepository from k8s.gcr.io to registry.k8s.io for K8s >= 1.25
-      replace:
-        path: /etc/kubernetes/kubeadm-config.yaml
-        regexp: 'k8s\.gcr\.io'
-        replace: 'registry.k8s.io'
-      when: kube_upgrade_version is version('v1.25.0', '>=')
+        {% if kube_upgrade_version is version('v1.25.0', '>=') %}
+        remove_arg "allow-privileged" "$CFG"
+        sed -i 's/,PodSecurityPolicy//g; s/PodSecurityPolicy,//g; s/PodSecurityPolicy//g' "$CFG"
+        sed -i 's/experimental-cluster-signing-duration/cluster-signing-duration/g' "$CFG"
+        sed -i 's/k8s\.gcr\.io/registry.k8s.io/g' "$CFG"
+        {% endif %}
 
-    - name: Update pod-infra-container-image to target pause version
-      lineinfile:
-        path: /etc/kubernetes/kubeadm-config.yaml
-        regexp: '^\s*pod-infra-container-image:'
-        line: "    pod-infra-container-image: {{ pod_infra_container_image }}"
-      when: kube_upgrade_version is version('v1.24.0', '<')
+        {% if kube_upgrade_version is version('v1.27.0', '>=') %}
+        remove_arg "pod-eviction-timeout" "$CFG"
+        remove_arg "apiserver-count" "$CFG"
+        {% endif %}
 
-    - name: Remove deprecated pod-infra-container-image kubelet extraArg for K8s >= 1.24
-      lineinfile:
-        path: /etc/kubernetes/kubeadm-config.yaml
-        regexp: '^\s*pod-infra-container-image:'
-        state: absent
-      when: kube_upgrade_version is version('v1.24.0', '>=')
+        {% if kube_upgrade_version is version('v1.29.0', '>=') %}
+        sed -i '/^[[:space:]]*udpIdleTimeout:/d' "$CFG"
+        {% endif %}
 
-    - name: Ensure criSocket points to containerd when runtime is containerd
-      lineinfile:
-        path: /etc/kubernetes/kubeadm-config.yaml
-        regexp: '^\s*criSocket:'
-        line: '  criSocket: unix:///run/containerd/containerd.sock'
-      when: container_runtime == 'containerd'
+        {% if kube_upgrade_version is version('v1.30.0', '>=') %}
+        sed -i 's/,SecurityContextDeny//g; s/SecurityContextDeny,//g; s/SecurityContextDeny//g' "$CFG"
+        {% endif %}
 
-    - name: Upgrade kubeadm config kubernetesVersion
-      lineinfile:
-        path: /etc/kubernetes/kubeadm-config.yaml
-        regexp: '^kubernetesVersion:'
-        line: "kubernetesVersion: {{ kube_upgrade_version }}"
+        {% if container_runtime == 'containerd' %}
+        sed -i -E 's|(^[[:space:]]*criSocket:[[:space:]]*).*|\1unix:///run/containerd/containerd.sock|' "$CFG"
+        {% endif %}
+
+        {% if kube_upgrade_version is version('v1.30.0', '<') %}
+        sed -i -E "s|^kubernetesVersion:.*|kubernetesVersion: {{ kube_upgrade_version }}|" "$CFG"
+        {% endif %}
+      args:
+        executable: /bin/bash
 
     - name: Detect current kubeadm-config apiVersion
       shell: "grep -m1 '^apiVersion:' /etc/kubernetes/kubeadm-config.yaml | awk '{print $2}'"
@@ -124,17 +158,151 @@
         (kube_upgrade_version is version('v1.31.0', '>=') and current_kubeadm_api.stdout != 'kubeadm.k8s.io/v1beta4')
   when: kubeadm_config_stat.stat.exists
 
-- name: "Upgrade the first master node: {{ inventory_hostname }} to {{ kube_upgrade_version }}"
+- name: Clean deprecated udpIdleTimeout from kube-system/kube-proxy ConfigMap for K8s >= 1.29
+  shell: |
+    set -euo pipefail
+    KUBECTL="{{ bin_dir }}/kubectl --kubeconfig=/etc/kubernetes/admin.conf"
+    PY_BIN=$(command -v python3 || command -v python)
+    TMP_CONF="/tmp/ko-kube-proxy-config.conf"
+    $KUBECTL -n kube-system get configmap kube-proxy -o jsonpath='{.data.config\.conf}' > "$TMP_CONF" 2>/dev/null || exit 0
+    if grep -qE '^[[:space:]]*udpIdleTimeout:' "$TMP_CONF"; then
+      sed -i '/^[[:space:]]*udpIdleTimeout:/d' "$TMP_CONF"
+      PATCH_JSON=$("$PY_BIN" -c 'import json, sys; print(json.dumps({"data": {"config.conf": open(sys.argv[1]).read()}}))' "$TMP_CONF")
+      $KUBECTL -n kube-system patch configmap kube-proxy --type=merge -p "$PATCH_JSON"
+    fi
+    rm -f "$TMP_CONF"
+  args:
+    executable: /bin/bash
+  when: >
+    kube_upgrade_version is version('v1.29.0', '>=') and (
+      (upgrade_node_role is defined and upgrade_node_role == 'first-master') or
+      (upgrade_node_role is not defined and inventory_hostname == groups['kube-master'][0])
+    )
+
+- name: Prepare in-cluster kube-system/kubeadm-config ConfigMap for K8s >= 1.30 upgrade apply
+  shell: |
+    set -euo pipefail
+    KUBECTL="{{ bin_dir }}/kubectl --kubeconfig=/etc/kubernetes/admin.conf"
+    PY_BIN=$(command -v python3 || command -v python)
+    ORIG="/tmp/ko-incluster-kubeadm-orig.yaml"
+    WORK="/tmp/ko-incluster-kubeadm-work.yaml"
+    trap 'rm -f "$ORIG" "$WORK" "${WORK}.tmp" "${WORK}.migrated"' EXIT
+
+    $KUBECTL -n kube-system get configmap kubeadm-config -o jsonpath='{.data.ClusterConfiguration}' > "$ORIG"
+    if [ ! -s "$ORIG" ]; then
+      echo "ERROR: kube-system/kubeadm-config ClusterConfiguration is empty" >&2
+      exit 1
+    fi
+    cp "$ORIG" "$WORK"
+
+    remove_arg() {
+      local key="$1" file="$2"
+      awk -v k="$key" '
+        skip_next {
+          if ($0 ~ /^[[:space:]]+value:[[:space:]]*/) { skip_next=0; next }
+          skip_next=0
+        }
+        $0 ~ "^[[:space:]]*" k ":[[:space:]]*" { next }
+        $0 ~ "^[[:space:]]*-[[:space:]]+name:[[:space:]]*\"?" k "\"?[[:space:]]*$" { skip_next=1; next }
+        { print }
+      ' "$file" > "${file}.tmp" && mv -f "${file}.tmp" "$file"
+    }
+
+    preserve_nodeport_range() {
+      local range="$1" file="$2"
+      awk -v r="$range" '
+        in_np && $0 ~ /^[[:space:]]+value:[[:space:]]*/ {
+          sub(/value:[[:space:]]*.*/, "value: " r)
+          in_np=0
+          print
+          next
+        }
+        { in_np=0 }
+        $0 ~ /^[[:space:]]*service-node-port-range:[[:space:]]*/ {
+          sub(/service-node-port-range:[[:space:]]*.*/, "service-node-port-range: " r)
+          print
+          next
+        }
+        $0 ~ /^[[:space:]]*-[[:space:]]+name:[[:space:]]*"?service-node-port-range"?[[:space:]]*$/ {
+          in_np=1
+          print
+          next
+        }
+        { print }
+      ' "$file" > "${file}.tmp" && mv -f "${file}.tmp" "$file"
+    }
+
+    if [ -f /etc/kubernetes/manifests/kube-apiserver.yaml ]; then
+      LIVE_RANGE=$(grep -oE -- '--service-node-port-range=[0-9]+-[0-9]+' /etc/kubernetes/manifests/kube-apiserver.yaml | head -n1 | cut -d= -f2 || true)
+      if [ -n "$LIVE_RANGE" ]; then
+        preserve_nodeport_range "$LIVE_RANGE" "$WORK"
+      fi
+    fi
+
+    remove_arg "kubelet-https" "$WORK"
+    remove_arg "allow-privileged" "$WORK"
+    remove_arg "pod-eviction-timeout" "$WORK"
+    remove_arg "apiserver-count" "$WORK"
+    sed -i 's/,PodSecurityPolicy//g; s/PodSecurityPolicy,//g; s/PodSecurityPolicy//g' "$WORK"
+    sed -i 's/,SecurityContextDeny//g; s/SecurityContextDeny,//g; s/SecurityContextDeny//g' "$WORK"
+    sed -i 's/experimental-cluster-signing-duration/cluster-signing-duration/g' "$WORK"
+    sed -i 's/k8s\.gcr\.io/registry.k8s.io/g' "$WORK"
+
+    {% if kube_upgrade_version is version('v1.31.0', '>=') %}
+    CUR_API=$(grep -m1 '^apiVersion:' "$WORK" | awk '{print $2}' || true)
+    if [ "$CUR_API" = "kubeadm.k8s.io/v1beta3" ]; then
+      {{ bin_dir }}/kubeadm config migrate --old-config="$WORK" --new-config="${WORK}.migrated"
+      mv -f "${WORK}.migrated" "$WORK"
+    fi
+    {% endif %}
+
+    if ! cmp -s "$ORIG" "$WORK"; then
+      PATCH_JSON=$("$PY_BIN" -c 'import json, sys; print(json.dumps({"data": {"ClusterConfiguration": open(sys.argv[1]).read()}}))' "$WORK")
+      $KUBECTL -n kube-system patch configmap kubeadm-config --type=merge -p "$PATCH_JSON"
+    fi
+  args:
+    executable: /bin/bash
+  when: >
+    kube_upgrade_version is version('v1.30.0', '>=') and (
+      (upgrade_node_role is defined and upgrade_node_role == 'first-master') or
+      (upgrade_node_role is not defined and inventory_hostname == groups['kube-master'][0])
+    )
+
+- name: "Upgrade the first master node (K8s < 1.30): {{ inventory_hostname }} to {{ kube_upgrade_version }}"
   shell: >
     {{ bin_dir }}/kubeadm upgrade apply --config=/etc/kubernetes/kubeadm-config.yaml --force
-    --ignore-preflight-errors=CoreDNSUnsupportedPlugins,CoreDNSMigration,CreateJob
+    --ignore-preflight-errors={{ upgrade_ignore_preflight_errors }}
   when: >
-    (upgrade_node_role is defined and upgrade_node_role == 'first-master') or
-    (upgrade_node_role is not defined and inventory_hostname == groups['kube-master'][0])
+    kube_upgrade_version is version('v1.30.0', '<') and (
+      (upgrade_node_role is defined and upgrade_node_role == 'first-master') or
+      (upgrade_node_role is not defined and inventory_hostname == groups['kube-master'][0])
+    )
+
+- name: "Upgrade the first master node (K8s >= 1.30): {{ inventory_hostname }} to {{ kube_upgrade_version }}"
+  shell: >
+    {{ bin_dir }}/kubeadm upgrade apply {{ kube_upgrade_version }} --yes --force
+    --ignore-preflight-errors={{ upgrade_ignore_preflight_errors }}
+  when: >
+    kube_upgrade_version is version('v1.30.0', '>=') and (
+      (upgrade_node_role is defined and upgrade_node_role == 'first-master') or
+      (upgrade_node_role is not defined and inventory_hostname == groups['kube-master'][0])
+    )
+
+- name: Sync local kubeadm-config.yaml kubernetesVersion after K8s >= 1.30 upgrade apply
+  lineinfile:
+    path: /etc/kubernetes/kubeadm-config.yaml
+    regexp: '^kubernetesVersion:'
+    line: "kubernetesVersion: {{ kube_upgrade_version }}"
+  when: >
+    kubeadm_config_stat.stat.exists and
+    kube_upgrade_version is version('v1.30.0', '>=') and (
+      (upgrade_node_role is defined and upgrade_node_role == 'first-master') or
+      (upgrade_node_role is not defined and inventory_hostname == groups['kube-master'][0])
+    )
 
 - name: "Upgrade the remaining master nodes: {{ inventory_hostname }} to {{ kube_upgrade_version }}"
   shell: >
-    {{ bin_dir }}/kubeadm upgrade node
+    {{ bin_dir }}/kubeadm upgrade node {{ upgrade_node_ignore_preflight_flag }}
     {% if kube_upgrade_version.split('.')[1]|int == 14 %}
     experimental-control-plane
     {% endif %}
@@ -144,7 +312,7 @@
 
 - name: "Upgrade worker node: {{ inventory_hostname }} to {{ kube_upgrade_version }}"
   shell: >
-    {{ bin_dir }}/kubeadm upgrade node
+    {{ bin_dir }}/kubeadm upgrade node {{ upgrade_node_ignore_preflight_flag }}
     {% if kube_upgrade_version.split('.')[1]|int == 14 %}
     config --kubelet-version {{ kube_upgrade_version }}
     {% endif %}

@@ -124,5 +124,38 @@
     executable: /bin/bash
   when: container_runtime == 'containerd' and inventory_hostname in (groups['kube-master'] + groups['kube-worker'] + groups['new-worker'])
 
+- name: Containerd | Sync sandbox pause image in config.toml if pause version changed
+  shell: |
+    set -euo pipefail
+    CFG="/etc/containerd/config.toml"
+    TARGET="{{ sandbox_image }}"
+    if [ ! -f "$CFG" ]; then
+      exit 0
+    fi
+    if grep -qE "(sandbox_image|sandbox)[[:space:]]*=[[:space:]]*\"${TARGET}\"" "$CFG"; then
+      exit 0
+    fi
+    cp -a "$CFG" "${CFG}.ko.bak"
+    sed -E \
+      -e "s|(sandbox_image[[:space:]]*=[[:space:]]*\")[^\"]+(\")|\1${TARGET}\2|g" \
+      -e "s|(^[[:space:]]*sandbox[[:space:]]*=[[:space:]]*\")[^\"]+(\")|\1${TARGET}\2|g" \
+      "$CFG" > "${CFG}.new"
+    if ! cmp -s "$CFG" "${CFG}.new"; then
+      {{ bin_dir }}/containerd -c "${CFG}.new" config dump >/dev/null
+      mv -f "${CFG}.new" "$CFG"
+      systemctl restart containerd
+      for i in $(seq 1 12); do
+        if systemctl is-active --quiet containerd; then
+          break
+        fi
+        sleep 2
+      done
+    else
+      rm -f "${CFG}.new"
+    fi
+  args:
+    executable: /bin/bash
+  when: container_runtime == 'containerd' and inventory_hostname in (groups['kube-master'] + groups['kube-worker'] + groups['new-worker'])
+
 - include_tasks: common.yml
   when: inventory_hostname in (groups['kube-master'] + groups['kube-worker'] + groups['new-worker'])

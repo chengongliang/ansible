@@ -19,6 +19,30 @@
     done
   when: kube_upgrade_version is version('v1.27.0', '>=')
 
+- name: Strip removed --keep-terminated-pod-volumes flag for K8s >= 1.31
+  shell: |
+    for f in /etc/sysconfig/kubelet /etc/default/kubelet /var/lib/kubelet/kubeadm-flags.env; do
+      if [ -f "$f" ]; then
+        sed -i -E 's/--keep-terminated-pod-volumes(=[^"[:space:]]+)?//g' "$f"
+      fi
+    done
+  when: kube_upgrade_version is version('v1.31.0', '>=')
+
+- name: Set failCgroupV1=false in kubelet config when allow_cgroup_v1 is explicitly enabled on K8s >= 1.35 cgroup v1 host
+  shell: |
+    set -euo pipefail
+    CFG="/var/lib/kubelet/config.yaml"
+    if [ ! -f /sys/fs/cgroup/cgroup.controllers ] && [ -f "$CFG" ]; then
+      if grep -qE '^[[:space:]]*failCgroupV1:' "$CFG"; then
+        sed -i -E 's|^([[:space:]]*)failCgroupV1:.*|\1failCgroupV1: false|' "$CFG"
+      else
+        echo "failCgroupV1: false" >> "$CFG"
+      fi
+    fi
+  args:
+    executable: /bin/bash
+  when: kube_upgrade_version is version('v1.35.0', '>=') and (allow_cgroup_v1 | default(false) | bool)
+
 - name: Config kublet
   lineinfile:
     path: /var/lib/kubelet/config.yaml

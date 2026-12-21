@@ -52,14 +52,28 @@
     state: absent
 
 - name: Restore etcd data
-  shell: "cd /etc/kubernetes/backup/etcd && \
-    ETCDCTL_API=3 {{ bin_dir }}/etcdctl snapshot restore \
-    {{ etcd_snapshot_name }} \
-    --data-dir={{ etcd_data_dir }} \
-    --name etcd-{{ inventory_hostname }} \
-    --initial-cluster {{ INITIAL_CLUSTER }} \
-    --initial-cluster-token etcd-cluster-token \
-    --initial-advertise-peer-urls https://{{ CURRENT_HOST_IP }}:2380"
+  shell: |
+    set -euo pipefail
+    cd /etc/kubernetes/backup/etcd
+    if [ -x "{{ bin_dir }}/etcdutl" ]; then
+      {{ bin_dir }}/etcdutl snapshot restore \
+        {{ etcd_snapshot_name }} \
+        --data-dir={{ etcd_data_dir }} \
+        --name etcd-{{ inventory_hostname }} \
+        --initial-cluster {{ INITIAL_CLUSTER }} \
+        --initial-cluster-token etcd-cluster-token \
+        --initial-advertise-peer-urls https://{{ CURRENT_HOST_IP }}:2380
+    else
+      ETCDCTL_API=3 {{ bin_dir }}/etcdctl snapshot restore \
+        {{ etcd_snapshot_name }} \
+        --data-dir={{ etcd_data_dir }} \
+        --name etcd-{{ inventory_hostname }} \
+        --initial-cluster {{ INITIAL_CLUSTER }} \
+        --initial-cluster-token etcd-cluster-token \
+        --initial-advertise-peer-urls https://{{ CURRENT_HOST_IP }}:2380
+    fi
+  args:
+    executable: /bin/bash
 
 - name: Authorization etcd data directory
   file:
