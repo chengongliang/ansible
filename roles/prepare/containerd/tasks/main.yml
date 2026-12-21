@@ -71,11 +71,26 @@
   args:
     executable: /bin/bash
 
+- name: Detect host systemd major version for runc compatibility
+  shell: "systemctl --version | awk 'NR==1 {print $2}' | grep -oE '^[0-9]+' || echo 999"
+  register: host_systemd_version_cmd
+  changed_when: false
+
+- name: Resolve runc download URL (pin v1.3.7 on systemd < 238 lacking AttachProcessesToUnit)
+  set_fact:
+    effective_runc_download_url: >-
+      {{
+        runc_download_url | replace('/runc/' ~ runc_version ~ '/', '/runc/v1.3.7/')
+        if (runc_version is version('v1.4.0', '>=') and (host_systemd_version_cmd.stdout | int) < 238)
+        else runc_download_url
+      }}
+
 - name: Download runc file
   get_url:
     validate_certs: no
-    url: "{{ runc_download_url }}"
-    dest: "{{ base_dir }}/runc"
+    url: "{{ effective_runc_download_url }}"
+    dest: "{{ base_dir }}/runc/runc.{{ architectures }}"
+    force: yes
     timeout: "{{ download_timeout_online }}"
 
 - name: Copy runc file atomically
