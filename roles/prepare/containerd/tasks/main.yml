@@ -176,6 +176,14 @@
   delay: 5
   tags: upgrade
 
+- name: Waiting for containerd CRI to be ready
+  shell: "{{ bin_dir }}/crictl --runtime-endpoint unix:///run/containerd/containerd.sock info >/dev/null"
+  register: containerd_cri_status
+  until: containerd_cri_status.rc == 0
+  retries: 10
+  delay: 3
+  tags: upgrade
+
 - name: Add crictl command completion
   lineinfile:
     dest: ~/.bashrc
