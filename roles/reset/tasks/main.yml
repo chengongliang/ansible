@@ -257,12 +257,14 @@
   command: ip route show proto bird
   changed_when: false
   register: bird_routes
+  ignore_errors: true
 
 - name: Delete Legacy route rule
   command: "ip route del {{ bird_route }} proto bird"
-  with_items: "{{ bird_routes.stdout_lines }}"
+  with_items: "{{ bird_routes.stdout_lines | default([]) }}"
   loop_control:
     loop_var: bird_route
+  ignore_errors: true
 
 - name: Systemctl daemon-reload
   systemd:
@@ -311,3 +313,4 @@
     state: absent
   run_once: true
   delegate_to: localhost
+  when: reset_cluster_dir | default(false) | bool

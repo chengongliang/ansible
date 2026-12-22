@@ -2,5 +2,7 @@
   - kube-master
   - kube-worker
   - new-worker
+  vars:
+    reset_cluster_dir: true
   roles:
   - reset
